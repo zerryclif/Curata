@@ -14,6 +14,10 @@
 (define-constant ERR-INSUFFICIENT-REPUTATION (err u107))
 (define-constant ERR-COOLDOWN-ACTIVE (err u108))
 (define-constant ERR-INVALID-TIER (err u109))
+(define-constant ERR-NO-REVENUE-AVAILABLE (err u110))
+(define-constant ERR-INVALID-REVENUE-SPLIT (err u111))
+(define-constant ERR-ALREADY-CLAIMED (err u112))
+(define-constant ERR-NOT-REVENUE-CONTRIBUTOR (err u113))
 
 (define-constant VOTING-PERIOD u1008)
 (define-constant MIN-VOTES-TO-MINT u10)
@@ -25,9 +29,15 @@
 (define-constant CURATOR-TIER-3-THRESHOLD u300)
 (define-constant REPUTATION-DECAY-RATE u1)
 (define-constant DECAY-PERIOD u1440)
+(define-constant ARTIST-REVENUE-SHARE u60)
+(define-constant VOTER-REVENUE-SHARE u30)
+(define-constant GALLERY-REVENUE-SHARE u10)
+(define-constant MIN-REVENUE-CLAIM u100000)
+(define-constant REVENUE-CLAIM-PERIOD u1440)
 
 (define-data-var next-artwork-id uint u1)
 (define-data-var gallery-fee uint u1000000)
+(define-data-var total-gallery-revenue uint u0)
 
 (define-map artworks
   { artwork-id: uint }
@@ -85,7 +95,114 @@
   }
 )
 
+(define-map artwork-revenue
+  { artwork-id: uint }
+  {
+    total-revenue: uint,
+    artist-claimed: uint,
+    voters-claimed: uint,
+    gallery-claimed: uint,
+    last-revenue-block: uint,
+    revenue-transactions: uint
+  }
+)
+
+(define-map voter-revenue-shares
+  { artwork-id: uint, voter: principal }
+  {
+    vote-weight: uint,
+    claimed-amount: uint,
+    last-claim-block: uint
+  }
+)
+
+(define-map revenue-transactions
+  { artwork-id: uint, transaction-id: uint }
+  {
+    amount: uint,
+    payer: principal,
+    transaction-block: uint,
+    purpose: (string-ascii 64)
+  }
+)
+
+(define-map artist-revenue-claims
+  { artist: principal, artwork-id: uint }
+  {
+    total-claimed: uint,
+    last-claim-block: uint,
+    claim-count: uint
+  }
+)
+
 (define-non-fungible-token curated-artwork uint)
+
+(define-private (initialize-artwork-revenue (artwork-id uint))
+  (map-set artwork-revenue
+    { artwork-id: artwork-id }
+    {
+      total-revenue: u0,
+      artist-claimed: u0,
+      voters-claimed: u0,
+      gallery-claimed: u0,
+      last-revenue-block: stacks-block-height,
+      revenue-transactions: u0
+    }
+  )
+)
+
+(define-private (get-artwork-revenue (artwork-id uint))
+  (default-to
+    { total-revenue: u0, artist-claimed: u0, voters-claimed: u0, 
+      gallery-claimed: u0, last-revenue-block: u0, revenue-transactions: u0 }
+    (map-get? artwork-revenue { artwork-id: artwork-id })
+  )
+)
+
+(define-private (calculate-artist-share (total-revenue uint))
+  (/ (* total-revenue ARTIST-REVENUE-SHARE) u100)
+)
+
+(define-private (calculate-voter-share (total-revenue uint))
+  (/ (* total-revenue VOTER-REVENUE-SHARE) u100)
+)
+
+(define-private (calculate-gallery-share (total-revenue uint))
+  (/ (* total-revenue GALLERY-REVENUE-SHARE) u100)
+)
+
+(define-private (record-voter-contribution (artwork-id uint) (voter principal) (weight uint))
+  (map-set voter-revenue-shares
+    { artwork-id: artwork-id, voter: voter }
+    {
+      vote-weight: weight,
+      claimed-amount: u0,
+      last-claim-block: u0
+    }
+  )
+)
+
+(define-private (get-voter-share (artwork-id uint) (voter principal))
+  (default-to
+    { vote-weight: u0, claimed-amount: u0, last-claim-block: u0 }
+    (map-get? voter-revenue-shares { artwork-id: artwork-id, voter: voter })
+  )
+)
+
+(define-private (calculate-voter-revenue-amount (artwork-id uint) (voter principal))
+  (let
+    (
+      (revenue-data (get-artwork-revenue artwork-id))
+      (voter-data (get-voter-share artwork-id voter))
+      (artwork (unwrap-panic (map-get? artworks { artwork-id: artwork-id })))
+      (total-voter-share (calculate-voter-share (get total-revenue revenue-data)))
+      (voter-weight (get vote-weight voter-data))
+      (total-votes (get votes artwork))
+      (voter-portion (if (> total-votes u0) (/ (* total-voter-share voter-weight) total-votes) u0))
+    )
+    voter-portion
+  )
+)
 
 (define-private (initialize-reputation-tiers)
   (begin
@@ -268,6 +385,7 @@
         { curator: tx-sender }
         (merge curator-rep { last-vote-block: current-block })
       )
+      (record-voter-contribution artwork-id tx-sender vote-weight)
       (ok true)
     )
   )
@@ -287,6 +405,7 @@
     
     (try! (nft-mint? curated-artwork artwork-id (get creator artwork)))
     (unwrap-panic (process-artwork-reputation artwork-id successful))
+    (initialize-artwork-revenue artwork-id)
     (map-set artworks
       { artwork-id: artwork-id }
       (merge artwork { minted: true })
@@ -385,6 +504,126 @@
     (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
     (var-set gallery-fee new-fee)
     (ok true)
+  )
+)
+
+(define-public (add-artwork-revenue (artwork-id uint) (amount uint) (purpose (string-ascii 64)))
+  (let
+    (
+      (artwork (unwrap! (map-get? artworks { artwork-id: artwork-id }) ERR-ARTWORK-NOT-FOUND))
+      (revenue-data (get-artwork-revenue artwork-id))
+      (new-total (+ (get total-revenue revenue-data) amount))
+      (transaction-id (+ (get revenue-transactions revenue-data) u1))
+    )
+    (asserts! (get minted artwork) ERR-ARTWORK-NOT-FOUND)
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    
+    (map-set artwork-revenue
+      { artwork-id: artwork-id }
+      (merge revenue-data {
+        total-revenue: new-total,
+        last-revenue-block: stacks-block-height,
+        revenue-transactions: transaction-id
+      })
+    )
+    (map-set revenue-transactions
+      { artwork-id: artwork-id, transaction-id: transaction-id }
+      {
+        amount: amount,
+        payer: tx-sender,
+        transaction-block: stacks-block-height,
+        purpose: purpose
+      }
+    )
+    (ok transaction-id)
+  )
+)
+
+(define-public (claim-artist-revenue (artwork-id uint))
+  (let
+    (
+      (artwork (unwrap! (map-get? artworks { artwork-id: artwork-id }) ERR-ARTWORK-NOT-FOUND))
+      (revenue-data (get-artwork-revenue artwork-id))
+      (artist (get creator artwork))
+      (artist-claim-data (default-to
+        { total-claimed: u0, last-claim-block: u0, claim-count: u0 }
+        (map-get? artist-revenue-claims { artist: artist, artwork-id: artwork-id })))
+      (total-artist-share (calculate-artist-share (get total-revenue revenue-data)))
+      (already-claimed (get artist-claimed revenue-data))
+      (available-amount (if (> total-artist-share already-claimed) 
+                          (- total-artist-share already-claimed) 
+                          u0))
+    )
+    (asserts! (is-eq tx-sender artist) ERR-NOT-AUTHORIZED)
+    (asserts! (get minted artwork) ERR-ARTWORK-NOT-FOUND)
+    (asserts! (>= available-amount MIN-REVENUE-CLAIM) ERR-NO-REVENUE-AVAILABLE)
+    
+    (try! (as-contract (stx-transfer? available-amount tx-sender artist)))
+    (map-set artwork-revenue
+      { artwork-id: artwork-id }
+      (merge revenue-data { artist-claimed: (+ already-claimed available-amount) })
+    )
+    (map-set artist-revenue-claims
+      { artist: artist, artwork-id: artwork-id }
+      {
+        total-claimed: (+ (get total-claimed artist-claim-data) available-amount),
+        last-claim-block: stacks-block-height,
+        claim-count: (+ (get claim-count artist-claim-data) u1)
+      }
+    )
+    (ok available-amount)
+  )
+)
+
+(define-public (claim-voter-revenue (artwork-id uint))
+  (let
+    (
+      (artwork (unwrap! (map-get? artworks { artwork-id: artwork-id }) ERR-ARTWORK-NOT-FOUND))
+      (voter-data (get-voter-share artwork-id tx-sender))
+      (available-amount (calculate-voter-revenue-amount artwork-id tx-sender))
+      (already-claimed (get claimed-amount voter-data))
+      (claimable-amount (if (> available-amount already-claimed) 
+                          (- available-amount already-claimed) 
+                          u0))
+    )
+    (asserts! (get minted artwork) ERR-ARTWORK-NOT-FOUND)
+    (asserts! (> (get vote-weight voter-data) u0) ERR-NOT-REVENUE-CONTRIBUTOR)
+    (asserts! (>= claimable-amount MIN-REVENUE-CLAIM) ERR-NO-REVENUE-AVAILABLE)
+    
+    (try! (as-contract (stx-transfer? claimable-amount tx-sender tx-sender)))
+    (map-set voter-revenue-shares
+      { artwork-id: artwork-id, voter: tx-sender }
+      (merge voter-data {
+        claimed-amount: (+ already-claimed claimable-amount),
+        last-claim-block: stacks-block-height
+      })
+    )
+    (ok claimable-amount)
+  )
+)
+
+(define-public (claim-gallery-revenue (artwork-id uint))
+  (let
+    (
+      (artwork (unwrap! (map-get? artworks { artwork-id: artwork-id }) ERR-ARTWORK-NOT-FOUND))
+      (revenue-data (get-artwork-revenue artwork-id))
+      (total-gallery-share (calculate-gallery-share (get total-revenue revenue-data)))
+      (already-claimed (get gallery-claimed revenue-data))
+      (available-amount (if (> total-gallery-share already-claimed) 
+                          (- total-gallery-share already-claimed) 
+                          u0))
+    )
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+    (asserts! (get minted artwork) ERR-ARTWORK-NOT-FOUND)
+    (asserts! (>= available-amount MIN-REVENUE-CLAIM) ERR-NO-REVENUE-AVAILABLE)
+    
+    (try! (as-contract (stx-transfer? available-amount tx-sender CONTRACT-OWNER)))
+    (map-set artwork-revenue
+      { artwork-id: artwork-id }
+      (merge revenue-data { gallery-claimed: (+ already-claimed available-amount) })
+    )
+    (var-set total-gallery-revenue (+ (var-get total-gallery-revenue) available-amount))
+    (ok available-amount)
   )
 )
 
@@ -502,3 +741,79 @@
     average-reputation: u100
   }
 )
+
+(define-read-only (get-artwork-revenue-info (artwork-id uint))
+  (let
+    (
+      (revenue-data (get-artwork-revenue artwork-id))
+      (total-revenue (get total-revenue revenue-data))
+    )
+    {
+      total-revenue: total-revenue,
+      artist-share: (calculate-artist-share total-revenue),
+      voter-share: (calculate-voter-share total-revenue),
+      gallery-share: (calculate-gallery-share total-revenue),
+      artist-claimed: (get artist-claimed revenue-data),
+      voters-claimed: (get voters-claimed revenue-data),
+      gallery-claimed: (get gallery-claimed revenue-data),
+      transactions: (get revenue-transactions revenue-data),
+      last-revenue-block: (get last-revenue-block revenue-data)
+    }
+  )
+)
+
+(define-read-only (get-voter-revenue-info (artwork-id uint) (voter principal))
+  (let
+    (
+      (voter-data (get-voter-share artwork-id voter))
+      (available-amount (calculate-voter-revenue-amount artwork-id voter))
+    )
+    {
+      vote-weight: (get vote-weight voter-data),
+      total-available: available-amount,
+      claimed-amount: (get claimed-amount voter-data),
+      unclaimed-amount: (if (> available-amount (get claimed-amount voter-data))
+                          (- available-amount (get claimed-amount voter-data))
+                          u0),
+      last-claim-block: (get last-claim-block voter-data)
+    }
+  )
+)
+
+(define-read-only (get-artist-revenue-info (artist principal) (artwork-id uint))
+  (let
+    (
+      (claim-data (default-to
+        { total-claimed: u0, last-claim-block: u0, claim-count: u0 }
+        (map-get? artist-revenue-claims { artist: artist, artwork-id: artwork-id })))
+      (revenue-data (get-artwork-revenue artwork-id))
+      (total-artist-share (calculate-artist-share (get total-revenue revenue-data)))
+      (already-claimed (get artist-claimed revenue-data))
+    )
+    {
+      total-share: total-artist-share,
+      claimed-amount: (get total-claimed claim-data),
+      unclaimed-amount: (if (> total-artist-share already-claimed) 
+                          (- total-artist-share already-claimed) 
+                          u0),
+      claim-count: (get claim-count claim-data),
+      last-claim-block: (get last-claim-block claim-data)
+    }
+  )
+)
+
+(define-read-only (get-revenue-transaction (artwork-id uint) (transaction-id uint))
+  (map-get? revenue-transactions { artwork-id: artwork-id, transaction-id: transaction-id })
+)
+
+(define-read-only (get-gallery-revenue-stats)
+  {
+    total-gallery-revenue: (var-get total-gallery-revenue),
+    artist-share-percent: ARTIST-REVENUE-SHARE,
+    voter-share-percent: VOTER-REVENUE-SHARE,
+    gallery-share-percent: GALLERY-REVENUE-SHARE,
+    min-claim-amount: MIN-REVENUE-CLAIM
+  }
+)
+
+
